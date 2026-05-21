@@ -1,0 +1,165 @@
+name: Terraform CI/CD
+
+on:
+  pull_request:
+    paths:
+      - "infra/**.tf"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "infra/**.tf"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+
+env:
+  TF_WORKING_DIR: infra
+  TF_PLAN_FILE: tfplan.binary
+
+permissions:
+  id-token: write        
+  contents: read
+  pull-requests: write   
+
+jobs:
+  terraform-plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+
+    outputs:
+      plan-artifact-name: ${{ steps.set-output.outputs.plan_artifact_name }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.5
+
+      - name: Azure OIDC Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          enable-AzPSSession: false
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          ARM_USE_OIDC: true
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+              terraform init \
+              -input=false \
+              -backend-config="resource_group_name=rg-rt2-rna-dev-tf-uks-001" \
+              -backend-config="storage_account_name=strt2rnatfstate" \
+              -backend-config="container_name=tfstate" \
+              -backend-config="key=rtsinfra.tfstate"
+
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          ARM_USE_OIDC: true
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          terraform plan \
+            -input=false \
+            -backend-config="resource_group_name=rg-rt2-rna-dev-tf-uks-001" \
+            -backend-config="storage_account_name=strt2rnatfstate" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=rtsinfra.tfstate" \
+            -var-file="${{ env.TF_WORKING_DIR }}/env/dev/infra.tfvars.json" \
+            -out=${{ env.TF_PLAN_FILE }} \
+            -no-color
+
+      - name: Save plan as artifact
+        id: set-output
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ github.run_id }}
+          path: ${{ env.TF_WORKING_DIR }}/${{ env.TF_PLAN_FILE }}
+          retention-days: 7
+
+      - name: Comment plan on PR6
+        if: github.event_name == 'pull_request'
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          recreate: true
+          path: plan-output.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          terraform show -no-color ${{ env.TF_WORKING_DIR }}/${{ env.TF_PLAN_FILE }} > plan-output.txt
+
+  terraform-apply:
+    name: Terraform Apply
+    needs: terraform-plan
+    runs-on: ubuntu-latest
+    # Protect with GitHub Environments for manual approval
+    environment:
+      name: production
+      url: https://portal.azure.com/
+
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download plan artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ github.run_id }}
+          path: ./plan
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.5
+
+      - name: Azure OIDC Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          enable-AzPSSession: false
+
+      - name: Terraform Init (same backend)
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          ARM_USE_OIDC: true
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+              terraform init \
+              -input=false \
+              -backend-config="resource_group_name=rg-rt2-rna-dev-tf-uks-001" \
+              -backend-config="storage_account_name=strt2rnatfstate" \
+              -backend-config="container_name=tfstate" \
+              -backend-config="key=rtsinfra.tfstate"
+
+      - name: Terraform Apply (using saved plan)
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          ARM_USE_OIDC: true
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          cp ../plan/${{ env.TF_PLAN_FILE }} ./
+          terraform apply -input=false ${{ env.TF_PLAN_FILE }}
